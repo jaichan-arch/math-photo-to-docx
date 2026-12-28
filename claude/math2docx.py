@@ -21,7 +21,12 @@ M = 'http://schemas.openxmlformats.org/officeDocument/2006/math'
 NS = (f'xmlns:w="{W}" xmlns:m="{M}" '
       'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"')
 
-LABEL = re.compile(r'^\(([a-z0-9]{1,4})\)\s+(.*)$')
+MFONT = '<w:rPr><w:rFonts w:ascii="Cambria Math" w:hAnsi="Cambria Math"/></w:rPr>'
+
+# '(a) ', 'a) ' and 'a. ' all print as 'a. '. A second, roman-numeral label may follow.
+LABEL = re.compile(r'^(\(?(?:[a-z]|[ivx]{1,4}|\d{1,3})[.)]\s+'
+                   r'(?:\(?(?:i{1,3}|iv|vi{0,3}|ix)[.)]\s+)?)(.*)$')
+ROW = re.compile(r'^\|\s*((?:[^|`]|`[^`]*`)+?)\s*\|\s*(.+)$')
 
 
 class SpecError(Exception):
@@ -31,7 +36,7 @@ class SpecError(Exception):
 # ---------- OMML building ----------
 
 def mrun(t):
-    return ('<m:r><m:rPr><m:sty m:val="p"/></m:rPr>'
+    return ('<m:r><m:rPr><m:sty m:val="p"/></m:rPr>' + MFONT +
             '<m:t xml:space="preserve">' + escape(t) + '</m:t></m:r>')
 
 
@@ -103,7 +108,7 @@ def to_omml(s, ln):
             if len(parts) != 2:
                 raise SpecError(f"line {ln}: a fraction needs exactly one '|' inside [ ]")
             num, den = parts
-            out.append('<m:f><m:fPr><m:type m:val="bar"/></m:fPr><m:num>' +
+            out.append('<m:f><m:fPr><m:ctrlPr>' + MFONT + '</m:ctrlPr></m:fPr><m:num>' +
                        to_omml(num, ln) + '</m:num><m:den>' + to_omml(den, ln) +
                        '</m:den></m:f>')
             i = j + 1
@@ -120,60 +125,98 @@ def to_omml(s, ln):
 
 # ---------- paragraphs ----------
 
-def text_par(text, bold=False):
-    rpr = '<w:rPr><w:b/></w:rPr>' if bold else ''
-    return ('<w:p><w:r>' + rpr + '<w:t xml:space="preserve">' + escape(text) +
-            '</w:t></w:r></w:p>')
+def run(text):
+    return '<w:r><w:t xml:space="preserve">' + escape(text) + '</w:t></w:r>'
 
 
-def inline_par(label, expr, ln):
-    lab = '<w:r><w:t xml:space="preserve">' + escape(label) + ' </w:t></w:r>'
-    return '<w:p>' + lab + '<m:oMath>' + to_omml(expr, ln) + '</m:oMath></w:p>'
+def par(inner, style='', centre=False):
+    ppr = f'<w:pStyle w:val="{style}"/>' if style else ''
+    ppr += '<w:jc w:val="center"/>' if centre else ''
+    return '<w:p>' + (f'<w:pPr>{ppr}</w:pPr>' if ppr else '') + inner + '</w:p>'
 
 
-def display_par(expr, ln):
-    return ('<w:p><w:pPr><w:jc w:val="center"/></w:pPr>'
-            '<m:oMathPara><m:oMathParaPr><m:jc m:val="centerGroup"/></m:oMathParaPr>'
-            '<m:oMath>' + to_omml(expr, ln) + '</m:oMath></m:oMathPara></w:p>')
+def omath(expr, ln, info):
+    expr = expr.strip()
+    info['exprs'].append(expr)
+    return '<m:oMath>' + to_omml(expr, ln) + '</m:oMath>'
+
+
+def left_equation(expr, ln, info):
+    return ('<m:oMathPara><m:oMathParaPr><m:jc m:val="left"/></m:oMathParaPr>' +
+            omath(expr, ln, info) + '</m:oMathPara>')
+
+
+def content(text, ln, info):
+    """Words with `maths` in backticks. ' // expr' at the end puts expr on a new line."""
+    text, brk, tail = text.partition(' // ')
+    parts = text.split('`')
+    if len(parts) % 2 == 0:
+        raise SpecError(f"line {ln}: a backtick is never closed")
+    out = ''
+    for i, part in enumerate(parts):
+        if i % 2:
+            out += omath(part, ln, info)
+        elif part:
+            if re.search(r'\[[^\[\]]*\|[^\[\]]*\]', part):
+                raise SpecError(f"line {ln}: put backticks around the fraction in '{part.strip()}'")
+            for frac in re.findall(r'\d+/\d+', part):
+                info['notes'].append(f"line {ln}: {frac} is plain text; if it is a fraction, "
+                                     f"write `[{frac.replace('/', '|')}]`")
+            out += run(part)
+    if brk:
+        out += '<w:r><w:br/></w:r>' + left_equation(tail.strip().strip('`'), ln, info)
+    return out
+
+
+def all_maths(s):
+    """True if a labelled line is only maths: it has a maths symbol and no words."""
+    words = re.search(r'[A-Za-z]{3,}', re.sub(r'sin|cos|tan|log', '', s))
+    return bool(re.search(r'[=+\-×÷^\[]', s)) and not words and '`' not in s
 
 
 def build(lines):
     """Return (document_xml, info). info records what the check should expect."""
-    body, expected_eqs, headings, spec_exprs = [], 0, [], []
+    body, section = [], ''
+    info = {'exprs': [], 'headings': [], 'keys': [], 'notes': []}
     for ln, raw in enumerate(lines, 1):
         line = raw.strip()
         if not line or line.startswith('%'):   # % = comment, never printed
             continue
+        if re.fullmatch(r'\([^()]*\bmarks?\)', line):
+            raise SpecError(f"line {ln}: put '{line}' on the question heading, not its own line")
+        row = ROW.match(line)
+        label = LABEL.match(line)
         if line.startswith('#'):
-            h = line[1:].strip()
-            headings.append(h)
-            body.append(text_par(h, bold=True))
+            level = min(len(line) - len(line.lstrip('#')), 3)
+            h = line.lstrip('#').strip()
+            # marks: '(1 + 1 = 2 marks)' becomes '(1+1 = 2 marks)'
+            h = re.sub(r'\([^()]*\bmarks?\)', lambda m: re.sub(r'\s*\+\s*', '+', m.group()), h)
+            section = h if level == 2 else section
+            info['headings'].append(f'Heading{level}')
+            info['keys'].append(h if level < 3 else f'{section} / {h}')
+            body.append(par(content(h, ln, info), f'Heading{level}'))
         elif line.startswith('='):
-            expr = line[1:].strip()
-            body.append(display_par(expr, ln))
-            spec_exprs.append(expr)
-            expected_eqs += 1
+            body.append(par(left_equation(line[1:], ln, info)))
         elif line.startswith('? '):           # ? = something to check, shown in brackets
-            body.append(text_par('[Check: ' + line[2:].strip() + ']'))
+            body.append(par(content('[Check: ' + line[2:].strip() + ']', ln, info)))
+        elif line.startswith('> '):
+            body.append(par(content(line[2:].strip(), ln, info), centre=True))
+        elif row:                             # table row: name, line break, values
+            body.append(par(content(row.group(1) + ': ', ln, info) + '<w:r><w:br/></w:r>' +
+                            content(' ' + row.group(2).rstrip('.') + '.', ln, info)))
+        elif label:
+            names = ''.join(n + '. ' for n in re.findall(r'\w+', label.group(1)))
+            rest = label.group(2)
+            body.append(par(run(names) + omath(rest, ln, info) if all_maths(rest)
+                            else content(names + rest, ln, info)))
         else:
-            m = LABEL.match(line)
-            if m:
-                expr = m.group(2).strip()
-                if re.search(r'[=+\-×÷^\[]', expr):   # looks like maths, not words
-                    body.append(inline_par('(' + m.group(1) + ')', expr, ln))
-                    spec_exprs.append(expr)
-                    expected_eqs += 1
-                else:
-                    body.append(text_par(line))
-            else:
-                body.append(text_par(line))
+            body.append(par(content(line, ln, info)))
     xml = ('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
            '<w:document ' + NS + '><w:body>' + ''.join(body) +
            '<w:sectPr><w:pgSz w:w="11906" w:h="16838"/>'
            '<w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440" '
            'w:header="708" w:footer="708" w:gutter="0"/>'
            '</w:sectPr></w:body></w:document>')
-    info = {'eqs': expected_eqs, 'exprs': spec_exprs, 'headings': headings}
     return xml, info
 
 
@@ -182,7 +225,32 @@ CONTENT_TYPES = ('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
     '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
     '<Default Extension="xml" ContentType="application/xml"/>'
     '<Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>'
+    '<Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/>'
     '</Types>')
+DOC_RELS = ('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+    '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+    '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>'
+    '</Relationships>')
+
+
+def heading_style(n, before, colour, size):
+    return (f'<w:style w:type="paragraph" w:styleId="Heading{n}"><w:name w:val="heading {n}"/>'
+            '<w:basedOn w:val="Normal"/><w:next w:val="Normal"/><w:uiPriority w:val="9"/><w:qFormat/>'
+            f'<w:pPr><w:keepNext/><w:keepLines/><w:spacing w:before="{before}" w:after="0"/>'
+            f'<w:outlineLvl w:val="{n - 1}"/></w:pPr>'
+            '<w:rPr><w:rFonts w:ascii="Aptos Display" w:hAnsi="Aptos Display"/>'
+            f'<w:color w:val="{colour}"/><w:sz w:val="{size}"/><w:szCs w:val="{size}"/></w:rPr></w:style>')
+
+
+# Same styles as the transcriber's reference copy: Word's standard headings, Aptos 12 pt body.
+STYLES = ('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+    f'<w:styles xmlns:w="{W}"><w:docDefaults><w:rPrDefault><w:rPr>'
+    '<w:rFonts w:ascii="Aptos" w:hAnsi="Aptos"/><w:sz w:val="24"/><w:szCs w:val="24"/>'
+    '<w:lang w:val="en-AU"/></w:rPr></w:rPrDefault><w:pPrDefault><w:pPr>'
+    '<w:spacing w:after="160" w:line="278" w:lineRule="auto"/></w:pPr></w:pPrDefault></w:docDefaults>'
+    '<w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/><w:qFormat/></w:style>' +
+    heading_style(1, 240, '0F4761', 32) + heading_style(2, 40, '0F4761', 26) +
+    heading_style(3, 40, '0A2F40', 24) + '</w:styles>')
 RELS = ('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
     '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
     '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>'
@@ -201,8 +269,8 @@ def check_docx(path, info):
     with zipfile.ZipFile(path) as z:
         root = ET.fromstring(z.read('word/document.xml'))
     maths = root.findall(f'.//{{{M}}}oMath')
-    if len(maths) != info['eqs']:
-        problems.append(f"equation count is {len(maths)}, spec has {info['eqs']}")
+    if len(maths) != len(info['exprs']):
+        problems.append(f"equation count is {len(maths)}, spec has {len(info['exprs'])}")
     for el in root.iter(f'{{{M}}}f'):
         if el.find(f'{{{M}}}num') is None or el.find(f'{{{M}}}den') is None:
             problems.append('a fraction is missing its numerator or denominator')
@@ -210,11 +278,14 @@ def check_docx(path, info):
         if el.find(f'{{{M}}}e') is None or el.find(f'{{{M}}}sup') is None:
             problems.append('a superscript is missing its base or exponent')
     for got_el, expr in zip(maths, info['exprs']):
-        got = ''.join(t.text or '' for t in got_el.iter(f'{{{M}}}t'))
+        got = strip_structure(''.join(t.text or '' for t in got_el.iter(f'{{{M}}}t')))
         want = strip_structure(expr)
         if got != want:
             problems.append(f"text order differs: file '{got}' vs spec '{want}'")
-    for h in sorted({h for h in info['headings'] if info['headings'].count(h) > 1}):
+    styles = [s.get(f'{{{W}}}val') for s in root.iter(f'{{{W}}}pStyle')]
+    if styles != info['headings']:
+        problems.append('heading levels in the file differ from the spec')
+    for h in sorted({k for k in info['keys'] if info['keys'].count(k) > 1}):
         problems.append(f"heading '{h}' appears more than once (duplicate page?)")
     if shutil.which('pandoc'):
         res = subprocess.run(['pandoc', '-f', 'docx', '-t', 'latex', os.path.abspath(path)],
@@ -223,6 +294,9 @@ def check_docx(path, info):
             problems.append('pandoc could not open the file: ' + res.stderr.strip()[:200])
         else:
             info['pandoc_frac'] = res.stdout.count('\\frac')
+            fracs = len(list(root.iter(f'{{{M}}}f')))
+            if info['pandoc_frac'] != fracs:
+                problems.append(f"pandoc read {info['pandoc_frac']} fractions, file has {fracs}")
     return problems
 
 
@@ -240,11 +314,15 @@ def main():
         z.writestr('[Content_Types].xml', CONTENT_TYPES)
         z.writestr('_rels/.rels', RELS)
         z.writestr('word/document.xml', xml)
+        z.writestr('word/_rels/document.xml.rels', DOC_RELS)
+        z.writestr('word/styles.xml', STYLES)
     print('wrote', out)
+    for note in info['notes']:
+        print('note, ' + note)
     if '--no-check' in sys.argv:
         return
     problems = check_docx(out, info)
-    print(f"equations: {info['eqs']}, headings: {len(info['headings'])}")
+    print(f"equations: {len(info['exprs'])}, headings: {len(info['headings'])}")
     if 'pandoc_frac' in info:
         print(f"pandoc round-trip: ok ({info['pandoc_frac']} fractions read back)")
     else:
